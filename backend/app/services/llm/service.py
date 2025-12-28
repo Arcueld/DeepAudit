@@ -852,6 +852,18 @@ Please analyze the following code:
             f"{i+1}| {line}" for i, line in enumerate(code.split('\n'))
         )
         
+        # 根据规则类别动态确定允许的问题类型
+        enabled_categories = set()
+        if rules:
+            enabled_categories = {rule.get('category') for rule in rules if rule.get('enabled', True) and rule.get('category')}
+        
+        # 如果没有规则或类别为空，默认允许所有类型（向后兼容）
+        if not enabled_categories:
+            allowed_types = "security|bug|performance|style|maintainability"
+        else:
+            # 只允许已启用规则对应的类别
+            allowed_types = "|".join(sorted(enabled_categories))
+        
         # 构建规则提示词
         rules_prompt = ""
         if rules:
@@ -861,12 +873,27 @@ Please analyze the following code:
                     rules_prompt += f"- [{rule.get('rule_code', '')}] {rule.get('name', '')}: {rule.get('description', '')}\n"
                     if rule.get('custom_prompt'):
                         rules_prompt += f"  检测要点: {rule.get('custom_prompt')}\n"
+            
+            # 添加类型限制说明
+            if enabled_categories:
+                category_names = {
+                    'security': '安全漏洞',
+                    'bug': 'Bug和逻辑错误',
+                    'performance': '性能问题',
+                    'style': '代码风格',
+                    'maintainability': '可维护性'
+                }
+                enabled_names = [category_names.get(cat, cat) for cat in sorted(enabled_categories)]
+                if is_chinese:
+                    rules_prompt += f"\n重要：请只检测以下类型的问题：{', '.join(enabled_names)}。不要检测其他类型的问题。\n"
+                else:
+                    rules_prompt += f"\nImportant: Only detect issues of these types: {', '.join(sorted(enabled_categories))}. Do not detect other types.\n"
         
-        # JSON Schema
-        schema = """{
+        # 动态构建 JSON Schema，只允许已启用规则的类型
+        schema = """{{
     "issues": [
-        {
-            "type": "security|bug|performance|style|maintainability",
+        {{
+            "type": "{allowed_types}",
             "severity": "critical|high|medium|low",
             "title": "string",
             "description": "string",
@@ -875,17 +902,17 @@ Please analyze the following code:
             "column": 1,
             "code_snippet": "string",
             "rule_code": "string (optional, if matched a specific rule)"
-        }
+        }}
     ],
     "quality_score": 0-100,
-    "summary": {
+    "summary": {{
         "total_issues": number,
         "critical_issues": number,
         "high_issues": number,
         "medium_issues": number,
         "low_issues": number
-    }
-}"""
+    }}
+}}""".format(allowed_types=allowed_types)
         
         # 构建完整的系统提示词
         if is_chinese:
@@ -1007,7 +1034,7 @@ Please analyze the following code:
                 if template:
                     output_language = self._get_output_language()
                     custom_prompt = template.content_zh if output_language == 'zh-CN' else template.content_en
-                    logger.info(f"📋 使用默认提示词模板: {template.name}")
+                    logger.info(f"使用默认提示词模板: {template.name}")
             
             # 获取规则集
             if rule_set_id:
@@ -1035,6 +1062,58 @@ Please analyze the following code:
         # 如果有自定义提示词，使用自定义分析
         if custom_prompt:
             return await self.analyze_code_with_custom_prompt(code, language, custom_prompt, rules)
+        
+        # 如果有规则集但没有提示词，根据规则类别动态构建提示词并应用规则过滤
+        if rules:
+            # 提取已启用规则的类别
+            enabled_categories = {rule.get('category') for rule in rules if rule.get('enabled', True) and rule.get('category')}
+            
+            # 根据类别动态构建提示词内容
+            output_language = self._get_output_language()
+            is_chinese = output_language == 'zh-CN'
+            
+            dimension_parts = []
+            category_mapping = {
+                'security': ('安全漏洞（SQL注入、XSS、命令注入、路径遍历、SSRF、XXE、反序列化、硬编码密钥等）', 'Security vulnerabilities (SQL injection, XSS, command injection, path traversal, SSRF, XXE, deserialization, hardcoded secrets, etc.)'),
+                'bug': ('潜在的 Bug 和逻辑错误', 'Potential bugs and logical errors'),
+                'performance': ('性能问题和优化建议', 'Performance issues and optimization suggestions'),
+                'style': ('编码规范和代码风格', 'Coding standards and code style'),
+                'maintainability': ('可维护性和可读性', 'Maintainability and readability'),
+            }
+            
+            # 只添加已启用规则对应的维度
+            for cat in sorted(enabled_categories):
+                if cat in category_mapping:
+                    zh_text, en_text = category_mapping[cat]
+                    dimension_parts.append(zh_text if is_chinese else en_text)
+            
+            # 如果没有匹配的维度，默认包含所有（向后兼容）
+            if not dimension_parts:
+                if is_chinese:
+                    dimension_parts = [
+                        '安全漏洞（SQL注入、XSS、命令注入、路径遍历、SSRF、XXE、反序列化、硬编码密钥等）',
+                        '潜在的 Bug 和逻辑错误'
+                    ]
+                else:
+                    dimension_parts = [
+                        'Security vulnerabilities (SQL injection, XSS, command injection, path traversal, SSRF, XXE, deserialization, hardcoded secrets, etc.)',
+                        'Potential bugs and logical errors'
+                    ]
+            
+            dimensions_text = '\n'.join(f'- {part}' for part in dimension_parts)
+            
+            if is_chinese:
+                default_prompt = f"""你是一个专业的代码审计助手。请从以下维度全面分析代码：
+{dimensions_text}
+
+请尽可能多地找出代码中的所有问题，不要遗漏任何安全漏洞或潜在风险！"""
+            else:
+                default_prompt = f"""You are a professional code auditing assistant. Please comprehensively analyze the code from the following dimensions:
+{dimensions_text}
+
+Find as many issues as possible! Do NOT miss any security vulnerabilities or potential risks!"""
+            
+            return await self.analyze_code_with_custom_prompt(code, language, default_prompt, rules)
         
         # 否则使用硬编码的默认分析（兜底）
         return await self.analyze_code(code, language)

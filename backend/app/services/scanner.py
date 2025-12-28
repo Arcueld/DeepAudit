@@ -528,6 +528,21 @@ async def scan_repo_task(task_id: str, db_session_factory, user_config: dict = N
                     rule_set_id = scan_config.get('rule_set_id')
                     prompt_template_id = scan_config.get('prompt_template_id')
                     
+                    # 获取已启用规则的类别，用于结果过滤
+                    enabled_categories = set()
+                    if rule_set_id:
+                        from sqlalchemy.future import select
+                        from sqlalchemy.orm import selectinload
+                        from app.models.audit_rule import AuditRuleSet
+                        result = await db.execute(
+                            select(AuditRuleSet)
+                            .options(selectinload(AuditRuleSet.rules))
+                            .where(AuditRuleSet.id == rule_set_id)
+                        )
+                        rule_set = result.scalar_one_or_none()
+                        if rule_set and rule_set.rules:
+                            enabled_categories = {r.category for r in rule_set.rules if r.enabled and r.category}
+                    
                     if rule_set_id or prompt_template_id:
                         analysis = await llm_service.analyze_code_with_rules(
                             content, language,
@@ -548,8 +563,16 @@ async def scan_repo_task(task_id: str, db_session_factory, user_config: dict = N
                         task_control.cleanup_task(task_id)
                         return
                     
-                    # 保存问题
+                    # 保存问题 - 根据规则类别过滤结果
                     issues = analysis.get("issues", [])
+                    
+                    # 如果有规则集，只保存已启用规则类别对应的问题类型
+                    if enabled_categories:
+                        original_count = len(issues)
+                        issues = [issue for issue in issues if issue.get('type') in enabled_categories]
+                        filtered_count = original_count - len(issues)
+                        if filtered_count > 0:
+                            print(f"已过滤 {filtered_count} 个不符合规则类型的问题（只保留: {', '.join(sorted(enabled_categories))}）")
                     for issue in issues:
                         line_num = issue.get("line", 1)
                         
